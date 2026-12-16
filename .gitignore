@@ -1,0 +1,22 @@
+# Compiled binaries
+*.exe
+*.out
+背单词/vocab
+背单词/word
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Office temporary lock files
+~$*.docx
+~$*.xlsx
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local vocabulary practice progress
+背单词/.progress.json
