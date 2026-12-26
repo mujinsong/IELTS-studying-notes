@@ -29,7 +29,7 @@ go build -o vocab .
 | --- | --- | --- | --- |
 | `-file` | `--file` | 自动查找 `单词本.xlsx` | 指定 Excel 词表路径 |
 | `-sheet` | `--sheet` | `Sheet1` | 工作表名（不存在时自动使用第一个工作表） |
-| `-mode` | `--mode` | `zh2en` | `zh2en` 看中文拼英文 / `en2zh` 看英文回忆释义 / `copy` 抄写巩固 |
+| `-mode` | `--mode` | `zh2en` | `zh2en` 看中文拼英文 / `en2zh` 看英文回忆释义 / `choice` 四选一速刷 / `copy` 抄写巩固 |
 | `-limit` | `--limit` | `0`（全部） | 本次随机抽查的单词数量 |
 | `-case` | `--case` | `false` | 是否区分英文大小写 |
 | `-no-review` | `--no-review` | `false` | 本轮结束后跳过错题重练询问 |
@@ -48,21 +48,25 @@ go build -o vocab .
 # 1. 随机抽 20 个尚未学过的新词，看中文拼英文
 python3 word.py --new --mode zh2en --limit 20
 
-# 2. 集中复习历史错题（首试答对后会自动移出错题本）
+# 2. 四选一速刷模式（从全量词表抽取干扰项）
+python3 word.py --mode choice --limit 20
+
+# 3. 集中复习历史错题（首试答对后会自动移出错题本）
 python3 word.py --wrong
 
-# 3. 查看整体学习进度、正确率与错题清单
+# 4. 查看整体学习进度、正确率与错题清单
 python3 word.py --stats
 
-# 4. 查询单词或中文释义
+# 5. 查询单词或中文释义
 python3 word.py --search otter
 python3 word.py --search 消灭
 
-# 5. 重新生成在线单词表 Markdown
+# 6. 重新生成在线单词表 Markdown
 python3 word.py --export-md 单词表.md
 
-# 6. 运行单元测试
+# 7. 运行单元测试（Python / Go）
 python3 -m unittest discover -s . -v
+go test -v ./...
 ```
 
 ## 练习快捷键

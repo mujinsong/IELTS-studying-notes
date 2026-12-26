@@ -136,12 +136,11 @@ def load_vocab(xlsx_path: str | Path, sheet_name: str = "Sheet1") -> tuple[list[
 
     entries: list[WordEntry] = []
     index_by_key: dict[str, int] = {}
+    seen_non_empty = False
 
-    row_seq = -1
     for row_el in sheet_tree.iter():
         if _local_name(row_el.tag) != "row":
             continue
-        row_seq += 1
         cells: dict[int, str] = {}
         fallback_col = 0
         for cell in row_el:
@@ -164,7 +163,15 @@ def load_vocab(xlsx_path: str | Path, sheet_name: str = "Sheet1") -> tuple[list[
                 v_el = next((ch for ch in cell if _local_name(ch.tag) == "v"), None)
                 if v_el is not None and v_el.text is not None:
                     if ctype == "s":
-                        value = shared_strings[int(v_el.text)]
+                        try:
+                            sidx = int(v_el.text)
+                        except ValueError:
+                            value = ""
+                        else:
+                            if 0 <= sidx < len(shared_strings):
+                                value = shared_strings[sidx]
+                    elif ctype == "b":
+                        value = "TRUE" if v_el.text == "1" else "FALSE"
                     else:
                         value = v_el.text
             cells[col_idx] = value
@@ -173,8 +180,10 @@ def load_vocab(xlsx_path: str | Path, sheet_name: str = "Sheet1") -> tuple[list[
         meaning = normalize_meaning(cells.get(1, ""))
         if not word or not meaning:
             continue
-        if row_seq == 0 and is_header_row(word, meaning):
-            continue
+        if not seen_non_empty:
+            seen_non_empty = True
+            if is_header_row(word, meaning):
+                continue
 
         key = word.lower()
         if key in index_by_key:
@@ -224,7 +233,7 @@ def load_progress(progress_path: Path) -> dict[str, ProgressRecord]:
     with progress_path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
     if not isinstance(raw, dict):
-        return {}
+        raise ValueError("进度文件顶层结构必须是 JSON 对象")
     progress: dict[str, ProgressRecord] = {}
     for key, val in raw.items():
         if not isinstance(val, dict):
@@ -302,6 +311,35 @@ def match_word(user_input: str, target: str, case_sensitive: bool) -> bool:
     return a == b if case_sensitive else a.lower() == b.lower()
 
 
+def build_choice_options(
+    target: WordEntry,
+    pool: list[WordEntry],
+    rng: random.Random | None = None,
+) -> tuple[list[WordEntry], int]:
+    """Build up to 4 shuffled options containing target and distinct distractors."""
+    chooser = rng if rng is not None else random
+    target_word_key = target.word.lower()
+    seen_meanings = {target.meaning}
+    distractors: list[WordEntry] = []
+
+    candidates = [e for e in pool if e.word.lower() != target_word_key]
+    chooser.shuffle(candidates)
+    for item in candidates:
+        if item.meaning in seen_meanings:
+            continue
+        seen_meanings.add(item.meaning)
+        distractors.append(item)
+        if len(distractors) == 3:
+            break
+
+    options = [target, *distractors]
+    chooser.shuffle(options)
+    correct_idx = next(
+        idx for idx, opt in enumerate(options) if opt.word.lower() == target_word_key
+    )
+    return options, correct_idx
+
+
 def _safe_input(prompt: str) -> str | None:
     try:
         return input(prompt).strip()
@@ -315,10 +353,13 @@ def run_round(
     mode: str,
     case_sensitive: bool,
     progress: dict[str, ProgressRecord] | None = None,
+    pool: list[WordEntry] | None = None,
+    on_update=None,
 ) -> tuple[list[WordEntry], int, int, bool]:
     wrong: list[WordEntry] = []
     correct_count = 0
     answered_count = 0
+    option_pool = pool if pool is not None else deck
 
     for idx, item in enumerate(deck, 1):
         print(f"\n[{idx}/{len(deck)}] ", end="")
@@ -326,6 +367,59 @@ def run_round(
             print(f"释义: {item.meaning}")
         elif mode == "copy":
             print(f"{item.word} | {item.meaning}")
+        elif mode == "choice":
+            print(f"单词: {item.word}")
+            options, correct_idx = build_choice_options(item, option_pool)
+            for opt_num, opt in enumerate(options, 1):
+                print(f"  {opt_num}. {opt.meaning}")
+            first_try = True
+            while True:
+                raw = _safe_input(f"请选择 1-{len(options)}（'0'/'s' 跳过，'q' 退出）: ")
+                if raw is None:
+                    return wrong, correct_count, answered_count, True
+                cleaned = normalize_space(raw)
+                lower = cleaned.lower()
+                if lower == "q":
+                    return wrong, correct_count, answered_count, True
+                if lower in {"0", "s"}:
+                    print(f"已跳过，正确选项: {correct_idx + 1}. {item.meaning}")
+                    answered_count += 1
+                    wrong.append(item)
+                    if progress is not None:
+                        record_attempt(progress, item, False)
+                        if on_update is not None:
+                            on_update()
+                    break
+                if cleaned == "" or not cleaned.isdigit() or not (1 <= int(cleaned) <= len(options)):
+                    print(f"请输入有效选项 1-{len(options)}（'0' 跳过，'q' 退出）。")
+                    continue
+
+                picked = int(cleaned) - 1
+                if picked == correct_idx:
+                    print("正确!")
+                    answered_count += 1
+                    if first_try:
+                        correct_count += 1
+                    else:
+                        wrong.append(item)
+                    if progress is not None:
+                        record_attempt(progress, item, first_try)
+                        if on_update is not None:
+                            on_update()
+                    break
+
+                first_try = False
+                print(
+                    f"选错了，正确选项是 {correct_idx + 1}. {item.meaning}（已记入错题）。"
+                )
+                answered_count += 1
+                wrong.append(item)
+                if progress is not None:
+                    record_attempt(progress, item, False)
+                    if on_update is not None:
+                        on_update()
+                break
+            continue
         else:
             print(f"单词: {item.word}")
             line = _safe_input("请先回忆释义，按回车查看答案（输入 'q' 退出）: ")
@@ -343,6 +437,8 @@ def run_round(
                 wrong.append(item)
             if progress is not None:
                 record_attempt(progress, item, remembered)
+                if on_update is not None:
+                    on_update()
             continue
 
         first_try = True
@@ -352,6 +448,9 @@ def run_round(
             if raw is None:
                 return wrong, correct_count, answered_count, True
             cleaned = normalize_space(raw)
+            if cleaned == "":
+                print("输入不能为空，请重新输入（输入 '?' 看提示，'0' 跳过，'q' 退出）。")
+                continue
             lower = cleaned.lower()
 
             if lower == "q":
@@ -365,6 +464,8 @@ def run_round(
                 wrong.append(item)
                 if progress is not None:
                     record_attempt(progress, item, False)
+                    if on_update is not None:
+                        on_update()
                 break
 
             if match_word(cleaned, item.word, case_sensitive):
@@ -376,6 +477,8 @@ def run_round(
                     wrong.append(item)
                 if progress is not None:
                     record_attempt(progress, item, first_try)
+                    if on_update is not None:
+                        on_update()
                 break
 
             first_try = False
@@ -477,21 +580,33 @@ def render_vocab_markdown(entries: list[WordEntry]) -> str:
         "",
         "## 快速导航",
         "",
-        f"- [高频词组速查（{len(phrases)} 条）](#高频词组速查共-{len(phrases)}-条)",
-        "- 按首字母浏览："
-        + " · ".join(f"[{letter}](#{letter.lower()})" for letter in letters),
-        "",
-        f"## 高频词组速查（共 {len(phrases)} 条）",
-        "",
-        "| # | 词组 / 表达 | 中文释义 |",
-        "| --- | --- | --- |",
     ]
-    for idx, entry in enumerate(phrases, 1):
+    if phrases:
         lines.append(
-            f"| {idx} | **{_escape_md_cell(entry.word)}** | {_escape_md_cell(entry.meaning)} |"
+            f"- [高频词组速查（{len(phrases)} 条）](#高频词组速查共-{len(phrases)}-条)"
         )
+    lines.append(
+        "- 按首字母浏览："
+        + " · ".join(f"[{letter}](#{letter.lower()})" for letter in letters)
+    )
+    lines.append("")
 
-    lines.extend(["", "## 完整词表（按字母分组）", ""])
+    if phrases:
+        lines.extend(
+            [
+                f"## 高频词组速查（共 {len(phrases)} 条）",
+                "",
+                "| # | 词组 / 表达 | 中文释义 |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for idx, entry in enumerate(phrases, 1):
+            lines.append(
+                f"| {idx} | **{_escape_md_cell(entry.word)}** | {_escape_md_cell(entry.meaning)} |"
+            )
+        lines.append("")
+
+    lines.extend(["## 完整词表（按字母分组）", ""])
     global_idx = 0
     for letter in letters:
         lines.append(f"### {letter}")
@@ -554,9 +669,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("zh2en", "en2zh", "copy"),
+        choices=("zh2en", "en2zh", "choice", "copy"),
         default="zh2en",
-        help="练习模式: zh2en（看中文拼英文，默认）、en2zh（看英文回忆释义）、copy（抄写巩固）",
+        help="练习模式: zh2en（看中文拼英文，默认）、en2zh（看英文回忆释义）、choice（四选一速刷）、copy（抄写巩固）",
     )
     parser.add_argument(
         "--limit",
@@ -622,6 +737,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.wrong and args.new:
         print("参数错误: --wrong 与 --new 不能同时使用。", file=sys.stderr)
         return 2
+    if args.limit < 0:
+        print("参数错误: --limit 不能为负数。", file=sys.stderr)
+        return 2
+    if args.export_md is not None and not args.export_md.strip():
+        print("参数错误: --export-md 路径不能为空。", file=sys.stderr)
+        return 2
+    if args.search is not None and not normalize_space(args.search):
+        print("参数错误: --search 关键字不能为空。", file=sys.stderr)
+        return 2
 
     try:
         xlsx_path = resolve_vocab_path(args.file)
@@ -645,7 +769,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.export_md is not None:
-        out_path = export_vocab_markdown(entries, args.export_md)
+        out_path = export_vocab_markdown(entries, args.export_md.strip())
         print(f"已导出 {len(entries)} 个词条到 Markdown: {out_path}")
         return 0
 
@@ -659,7 +783,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {idx:3d}. {item.word:<22} {item.meaning}")
         return 0
 
-    progress = load_progress(progress_path)
+    try:
+        progress = load_progress(progress_path)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        print(f"读取学习进度失败: {exc}", file=sys.stderr)
+        return 1
 
     if args.stats:
         print_global_stats(entries, progress, progress_path)
@@ -681,12 +809,16 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"词表: {xlsx_path} (Sheet: {sheet_used}) | 范围: {scope_label} ({len(deck)}/{len(entries)} 词) | 模式: {args.mode}"
     )
-    print("操作提示: 输入 '?' 或 'h' 查看提示 | '0' 或 's' 跳过并记入错题 | 'q' 提前结束")
+    if args.mode == "choice":
+        print("操作提示: 输入选项编号 1-4 作答 | '0' 或 's' 跳过并记入错题 | 'q' 提前结束")
+    else:
+        print("操作提示: 输入 '?' 或 'h' 查看提示 | '0' 或 's' 跳过并记入错题 | 'q' 提前结束")
 
     active_progress = None if args.no_save else progress
+    on_update = (lambda: save_progress(progress_path, progress)) if not args.no_save else None
     try:
         wrong, correct, answered, quit_early = run_round(
-            deck, args.mode, args.case, active_progress
+            deck, args.mode, args.case, active_progress, pool=entries, on_update=on_update
         )
         print_summary(answered, correct, wrong)
 
@@ -696,11 +828,11 @@ def main(argv: list[str] | None = None) -> int:
                 break
             random.shuffle(wrong)
             wrong, correct, answered, quit_early = run_round(
-                wrong, args.mode, args.case, active_progress
+                wrong, args.mode, args.case, active_progress, pool=entries, on_update=on_update
             )
             print_summary(answered, correct, wrong)
     finally:
-        if not args.no_save:
+        if not args.no_save and progress:
             save_progress(progress_path, progress)
 
     return 0

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -34,15 +36,16 @@ type ProgressRecord struct {
 }
 
 const (
-	modeZh2En = "zh2en"
-	modeEn2Zh = "en2zh"
-	modeCopy  = "copy"
+	modeZh2En  = "zh2en"
+	modeEn2Zh  = "en2zh"
+	modeChoice = "choice"
+	modeCopy   = "copy"
 )
 
 func main() {
 	fileFlag := flag.String("file", "", "词表 Excel 文件路径（默认自动查找当前或可执行文件目录下的 单词本.xlsx）")
 	sheetFlag := flag.String("sheet", "Sheet1", "工作表名称（若不存在则自动回退到第一个工作表）")
-	modeFlag := flag.String("mode", modeZh2En, "练习模式: zh2en（看中文拼英文）、en2zh（看英文回忆释义）、copy（抄写巩固）")
+	modeFlag := flag.String("mode", modeZh2En, "练习模式: zh2en（看中文拼英文）、en2zh（看英文回忆释义）、choice（四选一速刷）、copy（抄写巩固）")
 	limitFlag := flag.Int("limit", 0, "本次抽查词数（0 表示全部）")
 	caseFlag := flag.Bool("case", false, "是否区分英文大小写")
 	noReviewFlag := flag.Bool("no-review", false, "结束后跳过错题重练提示")
@@ -60,10 +63,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, "参数错误: -wrong 与 -new 不能同时使用。")
 		os.Exit(2)
 	}
+	if *limitFlag < 0 {
+		fmt.Fprintln(os.Stderr, "参数错误: -limit 不能为负数。")
+		os.Exit(2)
+	}
+	if hasFlag("export-md") && strings.TrimSpace(*exportMdFlag) == "" {
+		fmt.Fprintln(os.Stderr, "参数错误: -export-md 路径不能为空。")
+		os.Exit(2)
+	}
+	if hasFlag("search") && normalizeSpace(*searchFlag) == "" {
+		fmt.Fprintln(os.Stderr, "参数错误: -search 关键字不能为空。")
+		os.Exit(2)
+	}
 
 	mode := strings.ToLower(strings.TrimSpace(*modeFlag))
-	if mode != modeZh2En && mode != modeEn2Zh && mode != modeCopy {
-		fmt.Fprintf(os.Stderr, "不支持的模式: %s（可选: zh2en, en2zh, copy）\n", *modeFlag)
+	if mode != modeZh2En && mode != modeEn2Zh && mode != modeChoice && mode != modeCopy {
+		fmt.Fprintf(os.Stderr, "不支持的模式: %s（可选: zh2en, en2zh, choice, copy）\n", *modeFlag)
 		os.Exit(2)
 	}
 
@@ -98,12 +113,13 @@ func main() {
 		return
 	}
 
-	if strings.TrimSpace(*exportMdFlag) != "" {
-		if err := exportVocabMarkdown(entries, *exportMdFlag); err != nil {
+	if hasFlag("export-md") {
+		target := strings.TrimSpace(*exportMdFlag)
+		if err := exportVocabMarkdown(entries, target); err != nil {
 			fmt.Fprintf(os.Stderr, "导出 Markdown 失败: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("已导出 %d 个词条到 Markdown: %s\n", len(entries), *exportMdFlag)
+		fmt.Printf("已导出 %d 个词条到 Markdown: %s\n", len(entries), target)
 		return
 	}
 
@@ -157,15 +173,33 @@ func main() {
 
 	fmt.Printf("词表: %s (Sheet: %s) | 范围: %s (%d/%d 词) | 模式: %s\n",
 		xlsxPath, sheetUsed, scopeLabel, len(deck), len(entries), mode)
-	fmt.Println("操作提示: 输入 '?' 或 'h' 查看提示 | '0' 或 's' 跳过并记入错题 | 'q' 提前结束")
+	if mode == modeChoice {
+		fmt.Println("操作提示: 输入选项编号 1-4 作答 | '0' 或 's' 跳过并记入错题 | 'q' 提前结束")
+	} else {
+		fmt.Println("操作提示: 输入 '?' 或 'h' 查看提示 | '0' 或 's' 跳过并记入错题 | 'q' 提前结束")
+	}
 
 	var activeProgress map[string]*ProgressRecord
+	var onUpdate func()
 	if !*noSaveFlag {
 		activeProgress = progress
+		onUpdate = func() {
+			if err := saveProgress(progressPath, progress); err != nil {
+				fmt.Fprintf(os.Stderr, "警告: 保存学习进度失败: %v\n", err)
+			}
+		}
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt)
+		go func() {
+			<-sigCh
+			fmt.Println("\n已中断练习，已保存当前学习进度。")
+			_ = saveProgress(progressPath, progress)
+			os.Exit(0)
+		}()
 	}
 
 	scanner := bufio.NewScanner(os.Stdin)
-	wrong, correctCount, answeredCount, quit := runRound(scanner, deck, mode, *caseFlag, activeProgress)
+	wrong, correctCount, answeredCount, quit := runRound(scanner, deck, mode, *caseFlag, activeProgress, entries, rng, onUpdate)
 	printSummary(answeredCount, correctCount, wrong)
 
 	for !quit && !*noReviewFlag && len(wrong) > 0 {
@@ -179,11 +213,11 @@ func main() {
 			break
 		}
 		rng.Shuffle(len(wrong), func(i, j int) { wrong[i], wrong[j] = wrong[j], wrong[i] })
-		wrong, correctCount, answeredCount, quit = runRound(scanner, wrong, mode, *caseFlag, activeProgress)
+		wrong, correctCount, answeredCount, quit = runRound(scanner, wrong, mode, *caseFlag, activeProgress, entries, rng, onUpdate)
 		printSummary(answeredCount, correctCount, wrong)
 	}
 
-	if !*noSaveFlag {
+	if !*noSaveFlag && len(progress) > 0 {
 		if err := saveProgress(progressPath, progress); err != nil {
 			fmt.Fprintf(os.Stderr, "保存学习进度失败: %v\n", err)
 			os.Exit(1)
@@ -348,8 +382,9 @@ func loadVocab(path, sheetName string) ([]WordEntry, string, error) {
 
 	var entries []WordEntry
 	indexByKey := make(map[string]int)
+	seenNonEmpty := false
 
-	for rowIdx, row := range rows {
+	for _, row := range rows {
 		if len(row) < 2 {
 			continue
 		}
@@ -358,8 +393,11 @@ func loadVocab(path, sheetName string) ([]WordEntry, string, error) {
 		if word == "" || meaning == "" {
 			continue
 		}
-		if rowIdx == 0 && isHeaderRow(word, meaning) {
-			continue
+		if !seenNonEmpty {
+			seenNonEmpty = true
+			if isHeaderRow(word, meaning) {
+				continue
+			}
 		}
 
 		key := strings.ToLower(word)
@@ -439,6 +477,49 @@ func searchVocab(entries []WordEntry, keyword string) []WordEntry {
 	return matches
 }
 
+func buildChoiceOptions(target WordEntry, pool []WordEntry, rng *rand.Rand) ([]WordEntry, int) {
+	if rng == nil {
+		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	targetKey := strings.ToLower(target.Word)
+	seenMeanings := map[string]bool{target.Meaning: true}
+
+	var candidates []WordEntry
+	for _, item := range pool {
+		if strings.ToLower(item.Word) != targetKey {
+			candidates = append(candidates, item)
+		}
+	}
+	rng.Shuffle(len(candidates), func(i, j int) {
+		candidates[i], candidates[j] = candidates[j], candidates[i]
+	})
+
+	options := []WordEntry{target}
+	for _, item := range candidates {
+		if seenMeanings[item.Meaning] {
+			continue
+		}
+		seenMeanings[item.Meaning] = true
+		options = append(options, item)
+		if len(options) == 4 {
+			break
+		}
+	}
+
+	rng.Shuffle(len(options), func(i, j int) {
+		options[i], options[j] = options[j], options[i]
+	})
+
+	correctIdx := 0
+	for i, opt := range options {
+		if strings.ToLower(opt.Word) == targetKey {
+			correctIdx = i
+			break
+		}
+	}
+	return options, correctIdx
+}
+
 func escapeMdCell(s string) string {
 	s = strings.ReplaceAll(s, "|", `\|`)
 	s = strings.ReplaceAll(s, "\r\n", " ")
@@ -446,7 +527,7 @@ func escapeMdCell(s string) string {
 	return s
 }
 
-func exportVocabMarkdown(entries []WordEntry, outPath string) error {
+func renderVocabMarkdown(entries []WordEntry) string {
 	sorted := append([]WordEntry(nil), entries...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return strings.ToLower(sorted[i].Word) < strings.ToLower(sorted[j].Word)
@@ -458,10 +539,10 @@ func exportVocabMarkdown(entries []WordEntry, outPath string) error {
 		if strings.Contains(entry.Word, " ") {
 			phrases = append(phrases, entry)
 		}
-		r := rune(strings.ToUpper(entry.Word)[0])
+		runes := []rune(strings.ToUpper(entry.Word))
 		letter := "#"
-		if r >= 'A' && r <= 'Z' {
-			letter = string(r)
+		if len(runes) > 0 && runes[0] >= 'A' && runes[0] <= 'Z' {
+			letter = string(runes[0])
 		}
 		groups[letter] = append(groups[letter], entry)
 	}
@@ -489,15 +570,21 @@ func exportVocabMarkdown(entries []WordEntry, outPath string) error {
 	fmt.Fprintf(&b, "# 雅思单词表（共 %d 词）\n\n", len(sorted))
 	b.WriteString("> 本文件由 [word.py](word.py)（或 [word.go](word.go)）从 [单词本.xlsx](单词本.xlsx) 自动导出，方便在 GitHub / 编辑器中直接检索与复习。\n\n")
 	b.WriteString("## 快速导航\n\n")
-	fmt.Fprintf(&b, "- [高频词组速查（%d 条）](#高频词组速查共-%d-条)\n", len(phrases), len(phrases))
+	if len(phrases) > 0 {
+		fmt.Fprintf(&b, "- [高频词组速查（%d 条）](#高频词组速查共-%d-条)\n", len(phrases), len(phrases))
+	}
 	fmt.Fprintf(&b, "- 按首字母浏览：%s\n\n", strings.Join(navLinks, " · "))
-	fmt.Fprintf(&b, "## 高频词组速查（共 %d 条）\n\n", len(phrases))
-	b.WriteString("| # | 词组 / 表达 | 中文释义 |\n| --- | --- | --- |\n")
-	for i, entry := range phrases {
-		fmt.Fprintf(&b, "| %d | **%s** | %s |\n", i+1, escapeMdCell(entry.Word), escapeMdCell(entry.Meaning))
+
+	if len(phrases) > 0 {
+		fmt.Fprintf(&b, "## 高频词组速查（共 %d 条）\n\n", len(phrases))
+		b.WriteString("| # | 词组 / 表达 | 中文释义 |\n| --- | --- | --- |\n")
+		for i, entry := range phrases {
+			fmt.Fprintf(&b, "| %d | **%s** | %s |\n", i+1, escapeMdCell(entry.Word), escapeMdCell(entry.Meaning))
+		}
+		b.WriteString("\n")
 	}
 
-	b.WriteString("\n## 完整词表（按字母分组）\n\n")
+	b.WriteString("## 完整词表（按字母分组）\n\n")
 	globalIdx := 0
 	for _, letter := range letters {
 		fmt.Fprintf(&b, "### %s\n\n", letter)
@@ -509,16 +596,33 @@ func exportVocabMarkdown(entries []WordEntry, outPath string) error {
 		b.WriteString("\n")
 	}
 
+	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+func exportVocabMarkdown(entries []WordEntry, outPath string) error {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(outPath, []byte(b.String()), 0o644)
+	return os.WriteFile(outPath, []byte(renderVocabMarkdown(entries)), 0o644)
 }
 
-func runRound(scanner *bufio.Scanner, deck []WordEntry, mode string, caseSensitive bool, progress map[string]*ProgressRecord) ([]WordEntry, int, int, bool) {
+func runRound(
+	scanner *bufio.Scanner,
+	deck []WordEntry,
+	mode string,
+	caseSensitive bool,
+	progress map[string]*ProgressRecord,
+	pool []WordEntry,
+	rng *rand.Rand,
+	onUpdate func(),
+) ([]WordEntry, int, int, bool) {
 	var wrong []WordEntry
 	correctCount := 0
 	answeredCount := 0
+	optionPool := pool
+	if len(optionPool) == 0 {
+		optionPool = deck
+	}
 
 	for i, item := range deck {
 		fmt.Printf("\n[%d/%d] ", i+1, len(deck))
@@ -527,6 +631,54 @@ func runRound(scanner *bufio.Scanner, deck []WordEntry, mode string, caseSensiti
 			fmt.Printf("释义: %s\n", item.Meaning)
 		case modeCopy:
 			fmt.Printf("%s | %s\n", item.Word, item.Meaning)
+		case modeChoice:
+			fmt.Printf("单词: %s\n", item.Word)
+			options, correctIdx := buildChoiceOptions(item, optionPool, rng)
+			for idx, opt := range options {
+				fmt.Printf("  %d. %s\n", idx+1, opt.Meaning)
+			}
+			for {
+				fmt.Printf("请选择 1-%d（'0'/'s' 跳过，'q' 退出）: ", len(options))
+				raw, ok := readLine(scanner)
+				if !ok {
+					return wrong, correctCount, answeredCount, true
+				}
+				cleaned := normalizeSpace(raw)
+				lower := strings.ToLower(cleaned)
+				if lower == "q" {
+					return wrong, correctCount, answeredCount, true
+				}
+				if lower == "0" || lower == "s" {
+					fmt.Printf("已跳过，正确选项: %d. %s\n", correctIdx+1, item.Meaning)
+					answeredCount++
+					wrong = append(wrong, item)
+					recordAttempt(progress, item, false)
+					if onUpdate != nil {
+						onUpdate()
+					}
+					break
+				}
+				num, err := strconv.Atoi(cleaned)
+				if err != nil || num < 1 || num > len(options) {
+					fmt.Printf("请输入有效选项 1-%d（'0' 跳过，'q' 退出）。\n", len(options))
+					continue
+				}
+				answeredCount++
+				if num-1 == correctIdx {
+					fmt.Println("正确!")
+					correctCount++
+					recordAttempt(progress, item, true)
+				} else {
+					fmt.Printf("选错了，正确选项是 %d. %s（已记入错题）。\n", correctIdx+1, item.Meaning)
+					wrong = append(wrong, item)
+					recordAttempt(progress, item, false)
+				}
+				if onUpdate != nil {
+					onUpdate()
+				}
+				break
+			}
+			continue
 		case modeEn2Zh:
 			fmt.Printf("单词: %s\n", item.Word)
 			fmt.Print("请先回忆释义，按回车查看答案（输入 'q' 退出）: ")
@@ -549,6 +701,9 @@ func runRound(scanner *bufio.Scanner, deck []WordEntry, mode string, caseSensiti
 				wrong = append(wrong, item)
 			}
 			recordAttempt(progress, item, remembered)
+			if onUpdate != nil {
+				onUpdate()
+			}
 			continue
 		}
 
@@ -564,6 +719,10 @@ func runRound(scanner *bufio.Scanner, deck []WordEntry, mode string, caseSensiti
 				return wrong, correctCount, answeredCount, true
 			}
 			input := normalizeSpace(raw)
+			if input == "" {
+				fmt.Println("输入不能为空，请重新输入（输入 '?' 看提示，'0' 跳过，'q' 退出）。")
+				continue
+			}
 			lower := strings.ToLower(input)
 
 			switch lower {
@@ -577,6 +736,9 @@ func runRound(scanner *bufio.Scanner, deck []WordEntry, mode string, caseSensiti
 				answeredCount++
 				wrong = append(wrong, item)
 				recordAttempt(progress, item, false)
+				if onUpdate != nil {
+					onUpdate()
+				}
 				goto nextWord
 			}
 
@@ -589,6 +751,9 @@ func runRound(scanner *bufio.Scanner, deck []WordEntry, mode string, caseSensiti
 					wrong = append(wrong, item)
 				}
 				recordAttempt(progress, item, firstTry)
+				if onUpdate != nil {
+					onUpdate()
+				}
 				break
 			}
 

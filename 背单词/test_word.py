@@ -23,7 +23,9 @@ REAL_XLSX = MODULE_DIR / "单词本.xlsx"
 WORD_SCRIPT = MODULE_DIR / "word.py"
 
 
-def _build_minimal_xlsx(path: Path, sheet_name: str = "Vocab") -> None:
+def _build_minimal_xlsx(
+    path: Path, sheet_name: str = "Vocab", leading_blank_row: bool = False
+) -> None:
     content_types = """<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>
@@ -50,27 +52,33 @@ def _build_minimal_xlsx(path: Path, sheet_name: str = "Vocab") -> None:
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
 </Relationships>"""
 
-    sheet1 = """<?xml version="1.0" encoding="UTF-8"?>
+    blank_prefix = (
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>  </t></is></c></row>\n    '
+        if leading_blank_row
+        else ""
+    )
+    offset = 1 if leading_blank_row else 0
+    sheet1 = f"""<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
-    <row r="1">
-      <c r="A1" t="inlineStr"><is><t>word</t></is></c>
-      <c r="B1" t="inlineStr"><is><t>meaning</t></is></c>
+    {blank_prefix}<row r="{1 + offset}">
+      <c r="A{1 + offset}" t="inlineStr"><is><t>word</t></is></c>
+      <c r="B{1 + offset}" t="inlineStr"><is><t>meaning</t></is></c>
     </row>
-    <row r="2">
-      <c r="A2" t="inlineStr"><is><t>alpha</t></is></c>
-      <c r="B2" t="inlineStr"><is><t>第一个字母</t></is></c>
+    <row r="{2 + offset}">
+      <c r="A{2 + offset}" t="inlineStr"><is><t>alpha</t></is></c>
+      <c r="B{2 + offset}" t="inlineStr"><is><t>第一个字母</t></is></c>
     </row>
-    <row r="3">
-      <c r="A3" t="inlineStr"><is><t>onlyone</t></is></c>
+    <row r="{3 + offset}">
+      <c r="A{3 + offset}" t="inlineStr"><is><t>onlyone</t></is></c>
     </row>
-    <row r="4">
-      <c r="A4" t="inlineStr"><is><t>  </t></is></c>
-      <c r="B4" t="inlineStr"><is><t>blank</t></is></c>
+    <row r="{4 + offset}">
+      <c r="A{4 + offset}" t="inlineStr"><is><t>  </t></is></c>
+      <c r="B{4 + offset}" t="inlineStr"><is><t>blank</t></is></c>
     </row>
-    <row r="5">
-      <c r="A5" t="inlineStr"><is><t>beta  test</t></is></c>
-      <c r="B5" t="inlineStr"><is><t>测试|词条</t></is></c>
+    <row r="{5 + offset}">
+      <c r="A{5 + offset}" t="inlineStr"><is><t>beta  test</t></is></c>
+      <c r="B{5 + offset}" t="inlineStr"><is><t>测试|词条</t></is></c>
     </row>
   </sheetData>
 </worksheet>"""
@@ -266,6 +274,7 @@ class WordCliTests(unittest.TestCase):
             for mode, stdin_data, expected in (
                 ("zh2en", "?\n0\nq\n", "提示:"),
                 ("en2zh", "\ny\nq\n", "参考释义:"),
+                ("choice", "\n0\nq\n", "正确选项:"),
                 ("copy", "bad_input\n0\nq\n", "拼写有误"),
             ):
                 res = subprocess.run(
@@ -289,6 +298,114 @@ class WordCliTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn(expected, res.stdout)
+
+    def test_empty_input_does_not_penalize(self) -> None:
+        deck = [word.WordEntry(word="alpha", meaning="甲")]
+        old_stdin = sys.stdin
+        try:
+            for mode in ("zh2en", "copy"):
+                sys.stdin = io.StringIO("\n   \nalpha\n")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    wrong, correct, answered, quit_early = word.run_round(
+                        deck, mode, False
+                    )
+                self.assertFalse(quit_early)
+                self.assertEqual(answered, 1)
+                self.assertEqual(correct, 1)
+                self.assertEqual(wrong, [])
+                self.assertIn("输入不能为空", buf.getvalue())
+        finally:
+            sys.stdin = old_stdin
+
+    def test_leading_blank_row_header_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx = Path(tmp) / "blank_top.xlsx"
+            _build_minimal_xlsx(xlsx, leading_blank_row=True)
+            entries, _ = word.load_vocab(xlsx)
+            self.assertEqual([e.word for e in entries], ["alpha", "beta test"])
+
+    def test_validation_and_corrupted_progress(self) -> None:
+        for bad_args in (
+            ["--limit", "-1"],
+            ["--export-md", ""],
+            ["--search", "   "],
+        ):
+            res = subprocess.run(
+                [sys.executable, str(WORD_SCRIPT), *bad_args],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 2, f"Expected rc=2 for {bad_args}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_prog = Path(tmp) / "bad.json"
+            bad_prog.write_text("{not valid json", encoding="utf-8")
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(WORD_SCRIPT),
+                    "--file",
+                    str(REAL_XLSX),
+                    "--progress",
+                    str(bad_prog),
+                    "--stats",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("读取学习进度失败", res.stderr)
+
+    def test_export_without_phrases_and_non_ascii_word(self) -> None:
+        entries = [
+            word.WordEntry(word="éclair", meaning="闪电泡芙"),
+            word.WordEntry(word="otter", meaning="水獭"),
+        ]
+        md = word.render_vocab_markdown(entries)
+        self.assertNotIn("## 高频词组速查", md)
+        self.assertIn("### #", md)
+        self.assertIn("**éclair**", md)
+
+    def test_choice_options_and_progress_callback(self) -> None:
+        import random
+
+        pool = [
+            word.WordEntry(word="alpha", meaning="甲"),
+            word.WordEntry(word="beta", meaning="乙"),
+            word.WordEntry(word="gamma", meaning="丙"),
+            word.WordEntry(word="delta", meaning="丁"),
+            word.WordEntry(word="epsilon", meaning="戊"),
+        ]
+        rng = random.Random(7)
+        options, correct_idx = word.build_choice_options(pool[0], pool, rng)
+        self.assertEqual(len(options), 4)
+        self.assertEqual(options[correct_idx].word, "alpha")
+        self.assertEqual(len({o.meaning for o in options}), 4)
+
+        updates = 0
+
+        def on_update() -> None:
+            nonlocal updates
+            updates += 1
+
+        old_stdin = sys.stdin
+        progress: dict[str, word.ProgressRecord] = {}
+        try:
+            # Verify answering wrong records mistake and invokes on_update immediately
+            sys.stdin = io.StringIO("0\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                wrong, correct, answered, quit_early = word.run_round(
+                    [pool[0]], "choice", False, progress, pool=pool, on_update=on_update
+                )
+            self.assertFalse(quit_early)
+            self.assertEqual((answered, correct, len(wrong)), (1, 0, 1))
+            self.assertEqual(updates, 1)
+            self.assertTrue(progress["alpha"].needs_review)
+        finally:
+            sys.stdin = old_stdin
 
 
 if __name__ == "__main__":

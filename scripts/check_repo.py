@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "背单词"))
 import word as vocab_tool  # noqa: E402
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
 CORPUS_EXPECTED = {
     "交通类.md": 3,
     "健康类.md": 11,
@@ -40,6 +41,35 @@ def strip_fenced_blocks(lines: list[str]) -> list[tuple[int, str]]:
     return result
 
 
+def github_slug(heading: str) -> str:
+    """Compute a GitHub-compatible heading anchor slug."""
+    s = heading.strip()
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = s.replace("`", "").replace("*", "")
+    s = s.lower()
+    out: list[str] = []
+    for ch in s:
+        if ch == " ":
+            out.append("-")
+        elif ch == "-" or ch.isalnum() or "\u4e00" <= ch <= "\u9fff":
+            out.append(ch)
+    return "".join(out)
+
+
+def collect_slugs(text: str) -> set[str]:
+    slugs: set[str] = set()
+    counts: dict[str, int] = {}
+    for _, line in strip_fenced_blocks(text.splitlines()):
+        m = HEADING_RE.match(line)
+        if not m:
+            continue
+        base = github_slug(m.group(1))
+        n = counts.get(base, 0)
+        counts[base] = n + 1
+        slugs.add(base if n == 0 else f"{base}-{n}")
+    return slugs
+
+
 def check_repo() -> tuple[list[str], dict[str, int]]:
     errors: list[str] = []
 
@@ -47,18 +77,30 @@ def check_repo() -> tuple[list[str], dict[str, int]]:
     for p in sorted(ROOT.rglob("*")):
         if ".git" in p.parts:
             continue
-        if p.is_file() and (p.suffix.lower() in {".docx", ".exe"} or p.name == ".progress.json"):
+        if p.is_file() and (
+            p.suffix.lower() in {".docx", ".exe"} or p.name == ".progress.json"
+        ):
             errors.append(f"Disallowed file present: {p.relative_to(ROOT)}")
 
-    # 2. Markdown scanning
+    # 2. Markdown scanning & slug cache
     md_files = sorted(
         p for p in ROOT.rglob("*.md") if ".git" not in p.parts and p.is_file()
     )
+    texts_by_path: dict[Path, str] = {}
+    slugs_by_path: dict[Path, set[str]] = {}
+    for md in md_files:
+        resolved = md.resolve()
+        text = md.read_text(encoding="utf-8")
+        texts_by_path[resolved] = text
+        slugs_by_path[resolved] = collect_slugs(text)
+
     checked_links = 0
+    checked_anchors = 0
+    referenced_assets: set[Path] = set()
 
     for md in md_files:
         rel = md.relative_to(ROOT)
-        text = md.read_text(encoding="utf-8")
+        text = texts_by_path[md.resolve()]
         if not text.strip():
             errors.append(f"Empty markdown file: {rel}")
             continue
@@ -70,36 +112,57 @@ def check_repo() -> tuple[list[str], dict[str, int]]:
                 errors.append(f"{rel}:{idx}: empty list item: {line!r}")
             if re.match(r"^\s*\d+\.[^\s\d]", line):
                 errors.append(f"{rel}:{idx}: missing space after ordered list marker: {line!r}")
+            if line.startswith("|") and not line.rstrip().endswith("|"):
+                errors.append(f"{rel}:{idx}: unclosed markdown table row: {line!r}")
 
             for raw_target in LINK_RE.findall(line):
                 target = raw_target.strip()
-                if target.startswith(("http://", "https://", "mailto:", "#")):
+                if target.startswith(("http://", "https://", "mailto:")):
                     continue
-                path_part = urllib.parse.unquote(target.split("#", 1)[0])
+                if " " in target:
+                    errors.append(f"{rel}:{idx}: unencoded space in link target: {target!r}")
+                if target.startswith("#"):
+                    anchor = urllib.parse.unquote(target[1:])
+                    checked_anchors += 1
+                    if anchor not in slugs_by_path[md.resolve()]:
+                        errors.append(f"{rel}:{idx}: broken anchor #{anchor}")
+                    continue
+
+                parts = target.split("#", 1)
+                path_part = urllib.parse.unquote(parts[0])
+                anchor_part = urllib.parse.unquote(parts[1]) if len(parts) > 1 else ""
                 if not path_part:
                     continue
                 resolved = (md.parent / path_part).resolve()
                 checked_links += 1
                 if not resolved.exists():
                     errors.append(f"{rel}:{idx}: broken local link {target!r} -> {resolved}")
+                    continue
+                referenced_assets.add(resolved)
+                if anchor_part and resolved.suffix.lower() == ".md":
+                    checked_anchors += 1
+                    if anchor_part not in slugs_by_path.get(resolved, set()):
+                        errors.append(
+                            f"{rel}:{idx}: broken cross-file anchor {target!r}"
+                        )
 
-    # 3. Extracted writing assets
+    # 3. Extracted writing assets (present, non-empty, and referenced)
+    assets_dir = ROOT / "写作" / "assets"
     for i in range(1, 5):
-        img = ROOT / "写作" / "assets" / f"image{i}.png"
+        img = (assets_dir / f"image{i}.png").resolve()
         if not img.is_file() or img.stat().st_size == 0:
-            errors.append(f"Missing or empty extracted image: {img.relative_to(ROOT)}")
+            errors.append(f"Missing or empty extracted image: 写作/assets/image{i}.png")
+    if assets_dir.is_dir():
+        for asset in sorted(assets_dir.iterdir()):
+            if asset.is_file() and asset.resolve() not in referenced_assets:
+                errors.append(f"Orphaned asset not referenced by any markdown: {asset.relative_to(ROOT)}")
 
-    # 4. Speaking keywords table & tab sanity
+    # 4. Speaking keywords tab sanity
     kw_path = ROOT / "口语" / "素材库" / "关键词.md"
     if not kw_path.is_file():
         errors.append("Missing 口语/素材库/关键词.md")
-    else:
-        kw_text = kw_path.read_text(encoding="utf-8")
-        if "\t" in kw_text:
-            errors.append("口语/素材库/关键词.md contains tab characters")
-        for idx, line in enumerate(kw_text.splitlines(), 1):
-            if line.startswith("|") and not line.rstrip().endswith("|"):
-                errors.append(f"口语/素材库/关键词.md:{idx}: unclosed table row: {line!r}")
+    elif "\t" in kw_path.read_text(encoding="utf-8"):
+        errors.append("口语/素材库/关键词.md contains tab characters")
 
     # 5. Writing corpus checks
     corpus_dir = ROOT / "写作" / "语料库"
@@ -112,7 +175,6 @@ def check_repo() -> tuple[list[str], dict[str, int]]:
             errors.append(
                 f"写作/语料库 files mismatch: actual={sorted(actual_files)}, expected={sorted(expected_files)}"
             )
-        total_corpus = 0
         for fname, exp_count in CORPUS_EXPECTED.items():
             fpath = corpus_dir / fname
             if fpath.is_file():
@@ -121,36 +183,26 @@ def check_repo() -> tuple[list[str], dict[str, int]]:
                     errors.append(
                         f"写作/语料库/{fname}: expected {exp_count} items, found {len(secs)}"
                     )
-                total_corpus += len(secs)
-    # 6. Vocabulary table consistency (单词本.xlsx vs 单词表.md)
+
+    # 6. Vocabulary table exact consistency (单词本.xlsx vs 单词表.md)
     xlsx_path = ROOT / "背单词" / "单词本.xlsx"
     vocab_md_path = ROOT / "背单词" / "单词表.md"
     entries, _ = vocab_tool.load_vocab(xlsx_path)
     if not vocab_md_path.is_file():
         errors.append("Missing 背单词/单词表.md")
     else:
-        md_lines = vocab_md_path.read_text(encoding="utf-8").splitlines()
-        in_full_section = False
-        md_row_words: list[str] = []
-        for idx, line in enumerate(md_lines, 1):
-            if line.startswith("|") and not line.rstrip().endswith("|"):
-                errors.append(f"背单词/单词表.md:{idx}: unclosed table row")
-            if line == "## 完整词表（按字母分组）":
-                in_full_section = True
-                continue
-            if in_full_section and line.startswith("| "):
-                m = re.match(r"^\|\s*\d+\s*\|\s*\*\*(.+?)\*\*\s*\|", line)
-                if m:
-                    md_row_words.append(m.group(1).lower())
-        xlsx_words = sorted(e.word.lower() for e in entries)
-        if sorted(md_row_words) != xlsx_words:
+        expected_md = vocab_tool.render_vocab_markdown(entries)
+        actual_md = vocab_md_path.read_text(encoding="utf-8")
+        if actual_md != expected_md:
             errors.append(
-                f"背单词/单词表.md word list ({len(md_row_words)}) does not match 单词本.xlsx ({len(xlsx_words)})"
+                "背单词/单词表.md is out of sync with 单词本.xlsx; re-run: "
+                "python3 背单词/word.py --export-md 背单词/单词表.md"
             )
 
     stats = {
         "md_files": len(md_files),
         "checked_links": checked_links,
+        "checked_anchors": checked_anchors,
         "corpus_items": sum(CORPUS_EXPECTED.values()),
         "vocab_entries": len(entries),
     }
@@ -168,6 +220,7 @@ def main() -> int:
         "Repository check PASSED: "
         f"{stats['md_files']} markdown files, "
         f"{stats['checked_links']} local links, "
+        f"{stats['checked_anchors']} anchors, "
         f"{stats['corpus_items']} corpus items, "
         f"{stats['vocab_entries']} vocab entries verified."
     )
